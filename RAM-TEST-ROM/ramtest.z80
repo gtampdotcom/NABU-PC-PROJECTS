@@ -1,0 +1,1106 @@
+; NABU PC RAM test boot ROM.
+;
+; A 4K boot ROM (2732, in place of the IPL ROM) that tests the NABU's 64K of
+; DRAM and shows which chips are bad. The 64K is eight 64Kx1 chips, one per
+; data bit, so a bad bit (D0-D7) is a bad chip (or its socket / data line).
+;
+; It uses no main RAM for itself: no stack, no variables. Subroutines return
+; through IX or IY, and the few variables are kept in video RAM, which is on
+; separate chips. It loops for ever, so intermittent faults show up too.
+;
+; Tests (on 1000-FFFF; the ROM sits over 0000-0FFF):
+;   00/FF    March C- with 00 / FF (stuck bits, transitions, coupling)
+;   55/AA    March C- with 55 / AA (neighbouring bits in each byte)
+;   ADDRESS  each byte holds its own address (lo xor hi): address line faults
+;   REFRESH  write, wait about 2 s, read back (refresh / leaky cells)
+;   LOW 4K   the RAM under this ROM: the same tests, run from a copy in RAM
+;            with the ROM switched off. Only when the rest passed, since a
+;            bad chip would corrupt that copy.
+;
+; A failed bit shows BAD under its column, for that test, and on the ALL row
+; for every pass so far. The three LEDs light when anything has failed.
+;
+; Keys (hold for a few seconds; read between test steps):
+;   B  boot from the HCCA as the NABU's own ROM does (only this uses RAM)
+;   H  send the screen out the HCCA as text
+;
+; Build: z80asm ramtest.z80 -o ramtest.bin   (GNU z80asm; pads to 4096 bytes)
+
+VDATA: equ 0xA0
+VCTRL: equ 0xA1
+CTRL: equ 0x00                 ; bit 0: ROM off, bits 3-5: LEDs
+LEDS_ON: equ 0x38
+
+NAME: equ 0x0800               ; text screen, 40 x 24
+VARS: equ 0x3800               ; variables, in VRAM
+V_PASS: equ VARS + 0           ; pass count (lo, hi)
+V_ALL: equ VARS + 2            ; bits bad in any pass
+V_THIS: equ VARS + 3           ; bits bad this pass
+V_FAIL: equ VARS + 0x10        ; first failure of the current test: addr hi, addr lo, bits
+
+V_KEY: equ VARS + 4            ; the last key read (0: none)
+
+LOWRUN: equ 0x8000             ; where the low-4K test runs from
+
+AY_D: equ 0x40                 ; AY-3-8910 data (R14 = interrupt mask out,
+AY_A: equ 0x41                 ; R15 = interrupt status in: bit 0 = pending)
+HCCA: equ 0x80                 ; HCCA UART data
+KDATA: equ 0x90                ; keyboard 8251 data
+KCTRL: equ 0x91                ; keyboard 8251 status (bit 1: byte ready)
+
+; HCCA boot (only after B is chosen: from then on RAM is used)
+BOOT_HDR: equ 0x1000           ; the 16-byte header of the packet coming in
+BOOT_DEST: equ 0x1010          ; where the next packet's data goes
+BOOT_PAK: equ 0x1012           ; the packet number
+BOOT_SP: equ 0x1100            ; stack
+LOAD: equ 0x140D               ; segment 000001 loads here (as the IPL ROM)
+ENTRY: equ 0x140F              ; and starts here
+
+ROW_PASS: equ NAME + 3 * 40 + 5
+ROW_T1: equ NAME + 6 * 40 + 8
+ROW_T2: equ NAME + 7 * 40 + 8
+ROW_T3: equ NAME + 8 * 40 + 8
+ROW_T4: equ NAME + 9 * 40 + 8
+ROW_T5: equ NAME + 10 * 40 + 8
+ROW_ALL: equ NAME + 12 * 40 + 8
+ROW_FADDR: equ NAME + 14 * 40 + 16
+ROW_FBITS: equ NAME + 14 * 40 + 27
+ROW_STAT: equ NAME + 16 * 40
+ROW_NOW: equ NAME + 3 * 40 + 11
+ROW_MSG: equ NAME + 17 * 40
+ROW_PNUM: equ NAME + 17 * 40 + 30
+
+; ---------------------------------------------------------------- macros
+
+; VRAM write / read address (constant)
+VW: macro vaddr_
+    ld a, 0 + (vaddr_) & 0xFF
+    out (VCTRL), a
+    ld a, 0 + ((vaddr_) >> 8) | 0x40
+    out (VCTRL), a
+endm
+VR: macro vaddr_
+    ld a, 0 + (vaddr_) & 0xFF
+    out (VCTRL), a
+    ld a, 0 + (vaddr_) >> 8
+    out (VCTRL), a
+    nop
+    nop
+    nop
+    nop
+endm
+; VRAM write address from DE
+VWDE: macro
+    ld a, e
+    out (VCTRL), a
+    ld a, d
+    or 0x40
+    out (VCTRL), a
+endm
+; a VRAM data write, spaced for the VDP during the display
+VOUT: macro
+    out (VDATA), a
+    nop
+    nop
+    nop
+    nop
+endm
+VIN: macro
+    in a, (VDATA)
+    nop
+    nop
+    nop
+    nop
+endm
+
+; One-level calls: return address in IX (outer) or IY (inner). No labels
+; in macros (GNU z80asm 1.8 can't resolve them): $ + 7 is the address after
+; the jp (ld ix, nn is 4 bytes, jp nn is 3).
+CALLX: macro target_
+    ld ix, $ + 7
+    jp target_
+endm
+CALLY: macro target_
+    ld iy, $ + 7
+    jp target_
+endm
+; the same from the low-4K test, which runs from its copy at LOWRUN
+LCALLY: macro target_
+    ld iy, $ + 7 + LOWRUN - lowtest
+    jp LOWRUN + target_ - lowtest
+endm
+
+; Check the byte at HL against D. A wrong bit goes into C' (this test's
+; bad bits); the first failure of the test also goes to V_FAIL. B' is 0
+; until then. Uses A, A'. Only relative jumps: the low-4K test runs a copy.
+; 45 bytes; the jumps go to "ok" (+43: the end) and "acc" (+35: or c).
+CHK: macro
+    ld a, (hl)
+    xor d
+    jr z, $ + 43                ; -> ok
+    exx
+    inc b
+    dec b
+    jr nz, $ + 35               ; -> acc
+    inc b
+    exx
+    ex af, af'
+    ld a, 0 + (V_FAIL) & 0xFF
+    out (VCTRL), a
+    ld a, 0 + ((V_FAIL) >> 8) | 0x40
+    out (VCTRL), a
+    ld a, h
+    VOUT
+    ld a, l
+    VOUT
+    ex af, af'
+    VOUT
+    exx
+    or c                        ; acc:
+    ld c, a
+    exx
+endm                            ; ok:
+
+; HL to the first / last byte of the area: B = H after the last byte
+; (00 for 1000-FFFF, 10 for 0000-0FFF), C = H before the first (0F / FF).
+FIRST: macro
+    ld a, c
+    inc a
+    ld h, a
+    ld l, 0
+endm
+LAST: macro
+    ld a, b
+    dec a
+    ld h, a
+    ld l, 0xFF
+endm
+
+; A key from the keyboard (if one is waiting) into V_KEY. The keyboard's own
+; status bytes (80h and up, like the 95h it sends every 3.7 s) are skipped.
+; Uses A, L. 24 bytes; both jumps go to the end. Only relative jumps.
+KEYPOLL: macro
+    in a, (KCTRL)
+    and 2
+    jr z, $ + 20                ; -> end
+    in a, (KDATA)
+    cp 0x80
+    jr nc, $ + 14               ; -> end
+    ld l, a
+    ld a, 0 + (V_KEY) & 0xFF
+    out (VCTRL), a
+    ld a, 0 + ((V_KEY) >> 8) | 0x40
+    out (VCTRL), a
+    ld a, l
+    out (VDATA), a
+endm
+
+; A out the HCCA, once the UART can take it. Uses A'.
+HTX: macro
+    ex af, af'
+    ld a, 14
+    out (AY_A), a
+    ld a, 0x40                  ; mask: transmit buffer empty
+    out (AY_D), a
+    ld a, 15
+    out (AY_A), a
+    in a, (AY_D)
+    rra
+    jr nc, $ - 3                ; -> in a, (AY_D)
+    ex af, af'
+    out (HCCA), a
+endm
+
+; ---------------------------------------------------------------- start
+
+    org 0
+    di
+    xor a
+    out (CTRL), a               ; ROM on, LEDs off
+    jp init
+
+    ds 0x38 - $, 0xFF    ; (interrupts stay off)
+    di
+    jp init
+    ds 0x66 - $, 0xFF
+    jp init
+
+init:
+    ; VDP: text mode, display off while it's set up
+    ld hl, vdpregs
+    ld b, 8
+    ld c, 0x80
+.reg:
+    ld a, (hl)
+    out (VCTRL), a
+    ld a, c
+    out (VCTRL), a
+    inc hl
+    inc c
+    djnz .reg
+    ; clear all 16K of VRAM (also zeroes the variables)
+    VW 0
+    ld de, 0x4000
+.clr:
+    xor a
+    out (VDATA), a
+    dec de
+    ld a, d
+    or e
+    jr nz, .clr
+    ; font: characters 20h-5Fh
+    VW 0x0100                   ; (character 20h x 8)
+    ld hl, font
+    ld de, 64 * 8
+.fnt:
+    ld a, (hl)
+    out (VDATA), a
+    inc hl
+    dec de
+    ld a, d
+    or e
+    jr nz, .fnt
+    ; screen: spaces, then the fixed text
+    VW NAME
+    ld de, 960
+.sp:
+    ld a, ' '
+    out (VDATA), a
+    dec de
+    ld a, d
+    or e
+    jr nz, .sp
+    ld hl, screen
+.txt:
+    ld e, (hl)
+    inc hl
+    ld d, (hl)
+    inc hl
+    ld a, d
+    cp 0xFF
+    jr z, .txtdone
+    VWDE
+.ch:
+    ld a, (hl)
+    inc hl
+    or a
+    jr z, .txt
+    out (VDATA), a
+    jr .ch
+.txtdone:
+    ; PSG: sound off, port A (interrupt mask) out, port B (status) in
+    ld a, 7
+    out (AY_A), a
+    ld a, 0x7F
+    out (AY_D), a
+    ; keyboard 8251: reset, then 8N1 x16, receiver on
+    ld b, 5
+.kz:
+    xor a
+    out (KCTRL), a
+    nop
+    nop
+    djnz .kz
+    ld a, 0x40
+    out (KCTRL), a
+    nop
+    nop
+    ld a, 0x4E
+    out (KCTRL), a
+    nop
+    nop
+    ld a, 0x04
+    out (KCTRL), a
+    ; display on
+    ld a, 0xD0                  ; 16K, display on, text mode
+    out (VCTRL), a
+    ld a, 0x81
+    out (VCTRL), a
+
+; ---------------------------------------------------------------- passes
+
+pass:
+    ; pass count + 1, shown
+    VR V_PASS
+    VIN
+    ld l, a
+    VIN
+    ld h, a
+    inc hl
+    VW V_PASS
+    ld a, l
+    VOUT
+    ld a, h
+    VOUT
+    VW ROW_PASS
+    ld a, h
+    CALLY phex
+    ld a, l
+    CALLY phex
+
+    exx
+    ld bc, 0                    ; this test's bad bits, first-failure flag
+    exx
+
+    ld hl, now_t1
+    CALLX now
+    ld bc, 0x000F               ; 1000-FFFF
+    ld e, 0x00
+    CALLY march
+    ld de, ROW_T1
+    CALLX report
+    CALLY keychk
+
+    ld hl, now_t2
+    CALLX now
+    ld bc, 0x000F
+    ld e, 0x55
+    CALLY march
+    ld de, ROW_T2
+    CALLX report
+    CALLY keychk
+
+    ld hl, now_t3
+    CALLX now
+    ld bc, 0x000F
+    ld e, 0x00
+    CALLY afill
+    CALLY averify
+    ld e, 0xFF
+    CALLY afill
+    CALLY averify
+    ld de, ROW_T3
+    CALLX report
+    CALLY keychk
+
+    ld hl, now_t4
+    CALLX now
+    ld bc, 0x000F
+    ld e, 0xA5
+    CALLY afill
+    ; about 2 seconds with only the CPU's own refresh
+    ld h, 8
+.d1:
+    KEYPOLL
+    ld d, 0
+.d2:
+    ld e, 0
+.d3:
+    dec e
+    jr nz, .d3
+    dec d
+    jr nz, .d2
+    dec h
+    jr nz, .d1
+    ld e, 0xA5
+    CALLY averify
+    ld de, ROW_T4
+    CALLX report
+    CALLY keychk
+
+    ; the 4K under the ROM, only if 1000-FFFF is good (the test runs from it)
+    VR V_THIS
+    VIN
+    or a
+    jr nz, .skiplow
+    ld hl, now_t5
+    CALLX now
+    ld hl, lowtest
+    ld de, LOWRUN
+    ld bc, lowtest_end - lowtest
+    ldir
+    ld ix, .lowret
+    jp LOWRUN
+.lowret:
+    ld de, ROW_T5
+    CALLX report
+    jr .summary
+.skiplow:
+    ld de, ROW_T5
+    ld hl, msg_skip
+    CALLX pstr
+
+.summary:
+    CALLY keychk
+    ; ALL: what any pass found
+    VR V_THIS
+    VIN
+    ld l, a
+    VR V_ALL
+    VIN
+    or l
+    ld h, a
+    VW V_ALL
+    ld a, h
+    VOUT
+    VW V_THIS
+    xor a
+    VOUT
+    ld de, ROW_ALL
+    VWDE
+    ld l, h
+    CALLY pbits
+    ld a, h
+    or a
+    jr nz, .bad
+    xor a
+    out (CTRL), a
+    ld de, ROW_STAT
+    ld hl, msg_good
+    CALLX pstr
+    jp pass
+.bad:
+    ld a, LEDS_ON
+    out (CTRL), a
+    ld de, ROW_STAT
+    ld hl, msg_bad
+    CALLX pstr
+    jp pass
+
+; ---------------------------------------------------------------- routines
+
+; report (return IX): this test's bad bits (C') on the row at DE, into
+; V_THIS; its first failure (if any) on the LAST FAIL line. Clears C', B'.
+report:
+    VWDE
+    exx
+    ld a, c
+    exx
+    ld l, a
+    ld h, a
+    CALLY pbits
+    VR V_THIS
+    VIN
+    or h
+    ld h, a
+    VW V_THIS
+    ld a, h
+    VOUT
+    exx
+    ld a, b
+    exx
+    or a
+    jr z, .clean
+    VR V_FAIL
+    VIN
+    ld d, a
+    VIN
+    ld e, a
+    VIN
+    ld l, a
+    VW ROW_FADDR
+    ld a, d
+    CALLY phex
+    ld a, e
+    CALLY phex
+    VW ROW_FBITS
+    ld a, l
+    CALLY phex
+.clean:
+    exx
+    ld bc, 0
+    exx
+    jp (ix)
+
+; pbits (return IY): L's eight bits, D0 first, as "  OK" / " BAD" at the
+; current VRAM address. Uses A, B, L.
+pbits:
+    ld b, 8
+.bit:
+    ld a, ' '
+    VOUT
+    rr l
+    jr c, .b1
+    ld a, ' '
+    VOUT
+    ld a, 'O'
+    VOUT
+    ld a, 'K'
+    VOUT
+    djnz .bit
+    jp (iy)
+.b1:
+    ld a, 'B'
+    VOUT
+    ld a, 'A'
+    VOUT
+    ld a, 'D'
+    VOUT
+    djnz .bit
+    jp (iy)
+
+; phex (return IY): A as two hex digits at the current VRAM address. Uses A, E.
+phex:
+    ld e, a
+    rrca
+    rrca
+    rrca
+    rrca
+    and 0x0F
+    add a, 0x90
+    daa
+    adc a, 0x40
+    daa
+    VOUT
+    ld a, e
+    and 0x0F
+    add a, 0x90
+    daa
+    adc a, 0x40
+    daa
+    VOUT
+    jp (iy)
+
+; now (return IX): the string at HL as the test now running, next to PASS.
+now:
+    ld de, ROW_NOW
+    ; (falls into pstr)
+
+; pstr (return IX): the 0-terminated string at HL at VRAM address DE.
+pstr:
+    VWDE
+.c:
+    ld a, (hl)
+    or a
+    jr z, .e
+    VOUT
+    inc hl
+    jr .c
+.e:
+    jp (ix)
+
+; ---------------------------------------------------------------- keys
+
+; keychk (return IY): act on the key in V_KEY (and clear it).
+;   B: boot from the HCCA (doesn't come back)
+;   H: send the screen out the HCCA as text, 24 lines of 40 + CR LF
+; Uses A, D, E, L, A', and IX.
+keychk:
+    VR V_KEY
+    VIN
+    ld l, a
+    VW V_KEY
+    xor a
+    VOUT
+    ld a, l
+    and 0xDF                    ; letters to upper case
+    cp 'B'
+    jp z, boot
+    cp 'H'
+    jr z, .k_send
+    jp (iy)
+.k_send:
+    VR NAME
+    ld d, 24
+.k_row:
+    ld e, 40
+.k_col:
+    VIN
+    HTX
+    dec e
+    jr nz, .k_col
+    ld a, 13
+    HTX
+    ld a, 10
+    HTX
+    dec d
+    jr nz, .k_row
+    ld de, ROW_MSG
+    ld hl, msg_sent
+    CALLX pstr
+    jp (iy)
+
+; ---------------------------------------------------------------- HCCA boot
+
+; boot: load segment 000001 from the NABU network adapter at 140D and
+; start it at 140F, as the NABU's own ROM does (with the ROM copied to the
+; RAM under it, then switched off). From here on RAM is used: a stack and
+; the packet header at 1000-10FF. If the adapter doesn't answer, or a packet
+; keeps failing, it says so and goes back to testing.
+boot:
+    ; first the RAM the boot needs (1000-10FF: stack, header): 00 55 AA FF
+    ld e, 0
+    ld d, 4
+.b_pat:
+    ld hl, BOOT_HDR
+.b_pw:
+    ld (hl), e
+    inc l
+    jr nz, .b_pw
+.b_pr:
+    ld a, (hl)
+    cp e
+    jr nz, .b_bram
+    inc l
+    jr nz, .b_pr
+    ld a, e
+    add a, 0x55
+    ld e, a
+    dec d
+    jr nz, .b_pat
+    ld sp, BOOT_SP
+    ld de, ROW_MSG
+    ld hl, msg_boot
+    CALLX pstr
+    ; hello: 83 -> 10 06 E4
+    ld b, 5
+.b_hs:
+    push bc
+    ld a, 0x83
+    call tx
+    ld c, 0x10
+    call expect
+    jr c, .b_hsf
+    ld c, 0x06
+    call expect
+    jr c, .b_hsf
+    ld c, 0xE4
+    call expect
+.b_hsf:
+    pop bc
+    jr nc, .b_go
+    djnz .b_hs
+    ld hl, msg_noad
+    jr .b_fail
+.b_go:
+    ld hl, LOAD
+    ld (BOOT_DEST), hl
+    xor a
+    ld (BOOT_PAK), a
+.b_pak:
+    VW ROW_PNUM
+    ld a, (BOOT_PAK)
+    CALLY phex
+    ld b, 5                     ; tries for this packet
+.b_try:
+    push bc
+    call getpak
+    pop bc
+    jr nc, .b_ok
+    djnz .b_try
+    ld hl, msg_pfail
+    jr .b_fail
+.b_ok:
+    ld a, (BOOT_HDR + 11)       ; packet type: bit 4 = the last one
+    bit 4, a
+    jr nz, .b_done
+    ld hl, BOOT_PAK
+    inc (hl)
+    jr .b_pak
+.b_bram:
+    ld hl, msg_bram
+.b_fail:
+    ld de, ROW_MSG
+    CALLX pstr
+    jp pass
+.b_done:
+    ; as the NABU's ROM leaves things: the length at 140B, A5 5A at FFFE
+    ld hl, (BOOT_DEST)
+    ld de, LOAD
+    or a
+    sbc hl, de
+    ld (LOAD - 2), hl
+    ld a, 0xA5
+    ld (0xFFFE), a
+    ld a, 0x5A
+    ld (0xFFFF), a
+    ld a, 7
+    out (AY_A), a
+    ld a, 0x7F
+    out (AY_D), a
+    ; this ROM into the RAM under it, so the code goes on when it's off
+    ld hl, 0
+    ld de, 0
+    ld bc, 0x1000
+    ldir
+    ld a, 0x03                  ; ROM off, LEDs off
+    out (CTRL), a
+    ld sp, 0xFFEE
+    im 2
+    jp ENTRY
+
+; getpak: ask for packet BOOT_PAK of segment 000001 and take it in: the
+; header to BOOT_HDR, the data to BOOT_DEST on (which moves past it).
+; Carry set: it failed (no answer, not found, bad CRC).
+getpak:
+    ld a, 0x84
+    call tx
+    ld c, 0x10
+    call expect
+    ret c
+    ld c, 0x06
+    call expect
+    ret c
+    ld a, (BOOT_PAK)
+    call tx
+    ld a, 0x01                  ; segment 000001, low byte first
+    call tx
+    xor a
+    call tx
+    xor a
+    call tx
+    ld c, 0xE4
+    call expect
+    ret c
+    ld c, 0x91                  ; (90: no such segment)
+    call expect
+    ret c
+    ld a, 0x10
+    call tx
+    ld a, 0x06
+    call tx
+    ; the packet: 10 10 is a 10, 10 E1 is the end. Only stored here (the
+    ; bytes come fast); the CRC is checked after.
+    ld hl, BOOT_HDR
+    ld bc, 0                    ; bytes so far
+    call rx
+    jr .g_got
+.g_next:
+    call rxf
+.g_got:
+    ret c
+    cp 0x10
+    jr nz, .g_st
+    call rxf
+    ret c
+    cp 0x10
+    jr z, .g_st
+    cp 0xE1
+    jr z, .g_end
+    scf
+    ret
+.g_st:
+    ld (hl), a
+    inc hl
+    inc bc
+    ld a, c
+    cp 16
+    jr nz, .g_next
+    ld a, b
+    or a
+    jr nz, .g_next
+    ld hl, (BOOT_DEST)          ; header done: the data goes in place
+    jr .g_next
+.g_end:
+    ; header (16) + data + CRC (2); CRC-16 1021 over all of it -> 1D0F
+    ld h, b
+    ld l, c
+    ld de, 18
+    or a
+    sbc hl, de
+    ret c                       ; too short
+    push hl                     ; the data length
+    ld de, 0xFFFF
+    ld hl, BOOT_HDR
+    ld bc, 16
+    call crcblk
+    pop bc
+    push bc
+    inc bc
+    inc bc
+    ld hl, (BOOT_DEST)
+    call crcblk
+    pop bc
+    ld a, d
+    cp 0x1D
+    jr nz, .g_bad
+    ld a, e
+    cp 0x0F
+    jr nz, .g_bad
+    ld hl, (BOOT_DEST)
+    add hl, bc
+    ld (BOOT_DEST), hl          ; the next packet goes over this one's CRC
+    or a
+    ret
+.g_bad:
+    scf
+    ret
+
+; crcblk: the BC bytes at HL into the CRC in DE.
+crcblk:
+    ld a, b
+    or c
+    ret z
+    ld a, (hl)
+    inc hl
+    call crcb
+    dec bc
+    jr crcblk
+
+; crcb: A into the CRC in DE (CRC-16, 1021, high bit first).
+crcb:
+    push bc
+    xor d
+    ld d, a
+    ld b, 8
+.c_l:
+    sla e
+    rl d
+    jr nc, .c_n
+    ld a, d
+    xor 0x10
+    ld d, a
+    ld a, e
+    xor 0x21
+    ld e, a
+.c_n:
+    djnz .c_l
+    pop bc
+    ret
+
+; tx: A out the HCCA.
+tx:
+    HTX
+    ret
+
+; expect: carry clear if the next HCCA byte is C.
+expect:
+    call rx
+    ret c
+    cp c
+    ret z
+    scf
+    ret
+
+; rx: the next HCCA byte in A, carry set if none came (about 3.5 s).
+; rxf: the same once rx has set the AY up (and nothing was sent since).
+rx:
+    ld a, 14
+    out (AY_A), a
+    ld a, 0x80                  ; mask: byte received
+    out (AY_D), a
+    ld a, 15
+    out (AY_A), a
+rxf:
+    push bc
+    push de
+    ld d, 4
+.r_o:
+    ld bc, 0
+.r_w:
+    in a, (AY_D)
+    rra
+    jr c, .r_g
+    dec bc
+    ld a, b
+    or c
+    jr nz, .r_w
+    dec d
+    jr nz, .r_o
+    pop de
+    pop bc
+    scf
+    ret
+.r_g:
+    in a, (HCCA)
+    pop de
+    pop bc
+    or a
+    ret
+
+; ---------------------------------------------------------------- low 4K
+
+; Copied to LOWRUN and run there with the ROM off: only relative jumps
+; (and LCALLY, which calls the copy). Returns through IX (in this ROM) with
+; the ROM back on. The test routines are in here too: the main tests call
+; them where they are in the ROM, this calls their copy.
+lowtest:
+    ld a, 0x01
+    out (CTRL), a               ; ROM off: 0000-0FFF is RAM now
+    ld bc, 0x10FF               ; 0000-0FFF
+    ld e, 0x00
+    LCALLY march
+    ld e, 0x55
+    LCALLY march
+    ld e, 0x00
+    LCALLY afill
+    LCALLY averify
+    ld e, 0xFF
+    LCALLY afill
+    LCALLY averify
+    xor a
+    out (CTRL), a               ; ROM on
+    jp (ix)
+
+; march (return IY): March C- over the area in B / C, with E as the
+; background and its inverse as the foreground:
+;   up w0; up r0 w1; up r1 w0; down r0 w1; down r1 w0; up r0
+; Uses A, D, HL (and C', B' through CHK). Keeps B, C, E.
+march:
+    KEYPOLL
+    FIRST
+.m1:
+    ld (hl), e
+    inc hl
+    ld a, h
+    cp b
+    jr nz, .m1
+    KEYPOLL
+    FIRST
+    ld d, e
+.m2:
+    CHK
+    ld a, e
+    cpl
+    ld (hl), a
+    inc hl
+    ld a, h
+    cp b
+    jr nz, .m2
+    KEYPOLL
+    FIRST
+    ld a, e
+    cpl
+    ld d, a
+.m3:
+    CHK
+    ld (hl), e
+    inc hl
+    ld a, h
+    cp b
+    jr nz, .m3
+    KEYPOLL
+    LAST
+    ld d, e
+.m4:
+    CHK
+    ld a, e
+    cpl
+    ld (hl), a
+    dec hl
+    ld a, h
+    cp c
+    jr nz, .m4
+    KEYPOLL
+    LAST
+    ld a, e
+    cpl
+    ld d, a
+.m5:
+    CHK
+    ld (hl), e
+    dec hl
+    ld a, h
+    cp c
+    jr nz, .m5
+    KEYPOLL
+    FIRST
+    ld d, e
+.m6:
+    CHK
+    inc hl
+    ld a, h
+    cp b
+    jr nz, .m6
+    jp (iy)
+
+; afill (return IY): each byte of the area = address lo xor hi xor E.
+afill:
+    KEYPOLL
+    FIRST
+.w:
+    ld a, l
+    xor h
+    xor e
+    ld (hl), a
+    inc hl
+    ld a, h
+    cp b
+    jr nz, .w
+    jp (iy)
+
+; averify (return IY): check what afill wrote.
+averify:
+    KEYPOLL
+    FIRST
+.v:
+    ld a, l
+    xor h
+    xor e
+    ld d, a
+    CHK
+    inc hl
+    ld a, h
+    cp b
+    jr nz, .v
+    jp (iy)
+lowtest_end:
+
+; ---------------------------------------------------------------- data
+
+vdpregs:
+    db 0x00                  ; R0: text mode
+    db 0x90                  ; R1: 16K, display off, text mode
+    db NAME >> 10            ; R2: name table
+    db 0x00                  ; R3
+    db 0x00                  ; R4: patterns at 0000
+    db 0x00, 0x00            ; R5, R6
+    db 0xF4                  ; R7: white on dark blue
+
+now_t1:      db "NOW: 00/FF", 0
+now_t2:      db "NOW: 55/AA", 0
+now_t3:      db "NOW: ADDR ", 0
+now_t4:      db "NOW: REFR ", 0
+now_t5:      db "NOW: LOW4K", 0
+msg_good:    db "NO BAD CHIPS FOUND SO FAR               ", 0
+msg_bad:     db "BAD CHIP: SEE BAD ON THE ALL ROW        ", 0
+msg_skip:    db "  SKIPPED: THE RAM ABOVE IS BAD ", 0  ; (32: the whole row)
+; on row 17 (40: the whole row; the packet number goes at column 30)
+msg_sent:    db "SENT THIS SCREEN OUT THE HCCA           ", 0
+msg_boot:    db "BOOTING FROM THE HCCA: PACKET --        ", 0
+msg_noad:    db "HCCA BOOT: NO ADAPTER ANSWERED          ", 0
+msg_bram:    db "HCCA BOOT: CAN'T, THE RAM AT 1000 IS BAD", 0
+msg_pfail:   db "HCCA BOOT FAILED: BAD OR MISSING PACKET ", 0
+
+; The column heads: the data bits, and the chip for each on the NABU's
+; board (schematic NABU-01, rev 01 board: D0 = U49 ... D7 = U42). Another
+; board revision: change the chip numbers (4 characters a column).
+screen:
+    dw NAME + 0 * 40 + 0
+    db "NABU RAM TEST", 0
+    dw NAME + 1 * 40 + 0
+    db "64K = EIGHT 64KX1 CHIPS, ONE PER BIT", 0
+    dw NAME + 3 * 40 + 0
+    db "PASS", 0
+    dw NAME + 16 * 40 + 0
+    db "FIRST PASS RUNNING (ABOUT 15 SECONDS)", 0
+    dw NAME + 4 * 40 + 0
+    db "BIT       D0  D1  D2  D3  D4  D5  D6  D7", 0
+    dw NAME + 5 * 40 + 0
+    db "CHIP     U49 U48 U47 U46 U45 U44 U43 U42", 0
+    dw NAME + 6 * 40 + 0
+    db "00/FF     --  --  --  --  --  --  --  --", 0
+    dw NAME + 7 * 40 + 0
+    db "55/AA     --  --  --  --  --  --  --  --", 0
+    dw NAME + 8 * 40 + 0
+    db "ADDRESS   --  --  --  --  --  --  --  --", 0
+    dw NAME + 9 * 40 + 0
+    db "REFRESH   --  --  --  --  --  --  --  --", 0
+    dw NAME + 10 * 40 + 0
+    db "LOW 4K    --  --  --  --  --  --  --  --", 0
+    dw NAME + 12 * 40 + 0
+    db "ALL       --  --  --  --  --  --  --  --", 0
+    dw NAME + 14 * 40 + 0
+    db "LAST FAIL: ADDR ----  BITS --", 0
+    dw NAME + 18 * 40 + 0
+    db "BAD = REPLACE THAT CHIP (OR CHECK ITS", 0
+    dw NAME + 19 * 40 + 0
+    db "SOCKET / DATA LINE). BITS = WHICH BITS", 0
+    dw NAME + 20 * 40 + 0
+    db "WERE WRONG AT THAT ADDRESS (HEX).", 0
+    dw NAME + 21 * 40 + 0
+    db "LOW 4K = THE RAM UNDER THIS ROM, TESTED", 0
+    dw NAME + 22 * 40 + 0
+    db "ONLY WHEN THE REST PASSES. IT LOOPS.", 0
+    dw NAME + 23 * 40 + 0
+    db "HOLD B: BOOT FROM HCCA  H: SEND TO HCCA", 0
+    dw 0xFFFF
+
+font:
+    include 'font.inc'
+
+rom_end:
+    if rom_end > 0x1000
+rom_over_4k: equ the_rom_is_over_4k     ; (an error: the code and font don't fit)
+    endif
+    ds 0x1000 - $, 0xFF
